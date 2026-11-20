@@ -49,7 +49,8 @@ DEFAULT_DNS_TIMEOUT = 2.0
 DEFAULT_DNS_LIFETIME = 5.0
 DEFAULT_MAX_REDIRECTS = 10
 SUCCESS_RANGE = range(200, 400)
-USER_AGENT = "SiteCheck/1.0 (+https://github.com/maxim2347/site-check)"
+__version__ = "1.0.1"
+USER_AGENT = "SiteCheck/{__version__} (+https://github.com/maxim2347/site-check)"
 
 LOG = logging.getLogger("site_check")
 
@@ -413,7 +414,7 @@ def interactive_get_file() -> Optional[str]:
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         prog="site_check",
-        description="Site Check v1.0 — асинхронная проверка доступности сайтов.",
+        description="Site Check v{__version__} — асинхронная проверка доступности сайтов.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     src = p.add_mutually_exclusive_group()
@@ -440,7 +441,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                    help="Не открывать tkinter-диалог, если файл не задан")
     p.add_argument("-v", "--verbose", action="store_true", help="Подробный вывод")
     p.add_argument("-q", "--quiet", action="store_true", help="Только итоги")
-    p.add_argument("--version", action="version", version="Site Check 1.0")
+    p.add_argument("--version", action="version", version="Site Check {__version__}")
     return p.parse_args(argv)
 
 
