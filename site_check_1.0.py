@@ -1,0 +1,605 @@
+#!/usr/bin/env python3
+"""
+Site Check v1.0 — асинхронная утилита проверки доступности сайтов.
+
+Проверяет список доменов параллельно, определяет IP, протокол (HTTP/1.1
+или HTTP/2) и код ответа, сохраняет отчёт в CSV (utf-8-sig, ';') и
+опционально в JSON. Работает из CLI или через интерактивный выбор файла.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import csv
+import datetime
+import json
+import logging
+import os
+import socket
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+from urllib.parse import urlsplit, urlunsplit
+
+import httpx
+
+# Опциональные зависимости
+try:
+    import h2  # noqa: F401
+    HTTP2_AVAILABLE = True
+except ImportError:
+    HTTP2_AVAILABLE = False
+
+try:
+    import dns.asyncresolver
+    import dns.exception
+    DNSPYTHON_AVAILABLE = True
+except ImportError:
+    DNSPYTHON_AVAILABLE = False
+
+
+# ---------- Константы и логгер ----------
+
+DEFAULT_TIMEOUT = 10.0
+DEFAULT_CONCURRENCY = 20
+DEFAULT_DNS_TIMEOUT = 2.0
+DEFAULT_DNS_LIFETIME = 5.0
+DEFAULT_MAX_REDIRECTS = 10
+SUCCESS_RANGE = range(200, 400)
+USER_AGENT = "SiteCheck/1.0 (+https://github.com/maxim2347/site-check)"
+
+LOG = logging.getLogger("site_check")
+
+
+# ---------- Модель результата ----------
+
+@dataclass
+class CheckResult:
+    site: str
+    checked_at: datetime.datetime = field(default_factory=datetime.datetime.now)
+    ip: str = "не найден"
+    protocol: str = ""
+    code: int = 0
+    success: bool = False
+    error: Optional[str] = None
+    final_url: Optional[str] = None
+    duration_ms: int = 0
+
+
+# ---------- Нормализация URL ----------
+
+def normalize_site(raw: str) -> Optional[str]:
+    """
+    Возвращает нормализованный URL или None, если строку нельзя использовать.
+
+    Правила:
+      * пустые строки и комментарии (#) — отбрасываются;
+      * если схема не указана — подставляется https;
+      * IDN → punycode, хост в нижний регистр;
+      * нестандартные схемы — отбрасываются;
+      * порт сохраняется, если был указан.
+    """
+    if raw is None:
+        return None
+    s = raw.strip()
+    if not s or s.startswith("#"):
+        return None
+    if "://" not in s:
+        s = "https://" + s
+    try:
+        parts = urlsplit(s)
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https"):
+        return None
+    host = parts.hostname
+    if not host:
+        return None
+    try:
+        host_ascii = host.encode("idna").decode("ascii").lower()
+    except (UnicodeError, UnicodeDecodeError):
+        return None
+    netloc = host_ascii
+    try:
+        if parts.port:
+            netloc = f"{host_ascii}:{parts.port}"
+    except ValueError:
+        return None
+    path = parts.path or "/"
+    return urlunsplit((parts.scheme.lower(), netloc, path, parts.query, ""))
+
+
+def extract_hostname(site: str) -> Optional[str]:
+    try:
+        return urlsplit(site).hostname
+    except ValueError:
+        return None
+
+
+# ---------- Логирование ----------
+
+def setup_logging(debug_log: Optional[Path], verbose: bool, quiet: bool) -> None:
+    LOG.setLevel(logging.DEBUG if verbose else logging.INFO)
+    LOG.handlers.clear()
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S")
+
+    if not quiet:
+        ch = logging.StreamHandler(sys.stderr)
+        ch.setLevel(logging.DEBUG if verbose else logging.WARNING)
+        ch.setFormatter(fmt)
+        LOG.addHandler(ch)
+
+    if debug_log:
+        debug_log.parent.mkdir(parents=True, exist_ok=True)
+        fh = logging.FileHandler(debug_log, mode="w", encoding="utf-8")
+        fh.setLevel(logging.DEBUG)
+        fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        LOG.addHandler(fh)
+
+
+# ---------- DNS ----------
+
+async def get_active_dns() -> str:
+    if not DNSPYTHON_AVAILABLE:
+        return "dnspython не установлен"
+    try:
+        resolver = dns.asyncresolver.Resolver()
+        nameservers = list(resolver.nameservers or [])
+        return ", ".join(nameservers) if nameservers else "Системный по умолчанию"
+    except Exception as exc:  # noqa: BLE001
+        LOG.debug("Не удалось определить DNS: %s", exc)
+        return "Не удалось определить"
+
+
+async def resolve_ip(
+    host: str,
+    resolver: Optional["dns.asyncresolver.Resolver"],
+    cache: dict[str, str],
+    timeout: float,
+) -> str:
+    if not host:
+        return "не найден"
+    if host in cache:
+        return cache[host]
+
+    if resolver is not None:
+        try:
+            answers = await asyncio.wait_for(resolver.resolve(host, "A"), timeout=timeout)
+            ips = [str(r) for r in answers]
+            if ips:
+                cache[host] = ips[0]
+                return ips[0]
+        except Exception as exc:  # noqa: BLE001
+            LOG.debug("dnspython не смог разрешить %s: %s", host, exc)
+
+    # Fallback через системный getaddrinfo (не блокирует event loop)
+    try:
+        loop = asyncio.get_event_loop()
+        infos = await asyncio.wait_for(
+            loop.getaddrinfo(host, None, family=socket.AF_INET),
+            timeout=timeout,
+        )
+        if infos:
+            ip = infos[0][4][0]
+            cache[host] = ip
+            return ip
+    except Exception as exc:  # noqa: BLE001
+        LOG.debug("socket.getaddrinfo не смог разрешить %s: %s", host, exc)
+    return "не найден"
+
+
+# ---------- HTTP-проверка ----------
+
+async def _attempt(
+    client: httpx.AsyncClient, url: str, timeout: float
+) -> tuple[Optional[tuple[int, str, str]], Optional[str]]:
+    """Одна попытка GET. Тело ответа не читается — соединение сразу закрывается."""
+
+    async def _do() -> tuple[int, str, str]:
+        async with client.stream("GET", url, follow_redirects=True) as resp:
+            version = getattr(resp, "http_version", "HTTP/1.1") or "HTTP/1.1"
+            return resp.status_code, str(resp.url), version.upper()
+
+    try:
+        return await asyncio.wait_for(_do(), timeout=timeout), None
+    except asyncio.TimeoutError:
+        return None, f"Таймаут {timeout:.0f}с"
+    except (httpx.RequestError, httpx.TimeoutException) as exc:
+        return None, str(exc) or type(exc).__name__
+
+
+async def check_one(
+    site: str,
+    client: httpx.AsyncClient,
+    sem: asyncio.Semaphore,
+    resolver: Optional["dns.asyncresolver.Resolver"],
+    ip_cache: dict[str, str],
+    attempt_timeout: float,
+    dns_timeout: float,
+) -> CheckResult:
+    async with sem:
+        start = datetime.datetime.now()
+        result = CheckResult(site=site, checked_at=start)
+
+        # https сначала, http — как fallback
+        parts = urlsplit(site)
+        candidates = [site]
+        if parts.scheme == "https":
+            candidates.append(
+                urlunsplit(("http", parts.netloc, parts.path, parts.query, ""))
+            )
+
+        response_data: Optional[tuple[int, str, str]] = None
+        last_error: Optional[str] = None
+        for url in candidates:
+            LOG.debug("GET %s", url)
+            data, err = await _attempt(client, url, attempt_timeout)
+            if data is not None:
+                response_data = data
+                break
+            last_error = err
+
+        if response_data is None:
+            result.error = last_error or "Не опознан"
+            host = extract_hostname(site)
+            if host:
+                result.ip = await resolve_ip(host, resolver, ip_cache, dns_timeout)
+            result.duration_ms = int((datetime.datetime.now() - start).total_seconds() * 1000)
+            return result
+
+        code, final_url, http_version = response_data
+        result.code = code
+        result.success = code in SUCCESS_RANGE
+        result.final_url = final_url
+        scheme = "HTTPS" if final_url.startswith("https://") else "HTTP"
+        result.protocol = f"{scheme} ({http_version})"
+
+        host = extract_hostname(final_url) or extract_hostname(site)
+        if host:
+            result.ip = await resolve_ip(host, resolver, ip_cache, dns_timeout)
+
+        result.duration_ms = int((datetime.datetime.now() - start).total_seconds() * 1000)
+        return result
+
+
+# ---------- Прогресс ----------
+
+def print_progress(done: int, total: int) -> None:
+    percent = (done * 100) // total if total else 100
+    bar_len = 40
+    filled = percent * bar_len // 100
+    bar = "#" * filled + "-" * (bar_len - filled)
+    sys.stdout.write(f"\r[{bar}] {percent}% ({done} из {total})")
+    sys.stdout.flush()
+
+
+# ---------- Запись отчётов ----------
+
+def write_csv_atomic(path: Path, results: list[CheckResult], meta: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".csv.tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as f:
+            for key, value in meta.items():
+                f.write(f"# {key}: {value}\n")
+            f.write("\n")
+            writer = csv.writer(f, delimiter=";", quoting=csv.QUOTE_MINIMAL)
+            writer.writerow(
+                [
+                    "Дата",
+                    "Время",
+                    "Сайт",
+                    "IP-адрес",
+                    "Протокол",
+                    "Код ответа",
+                    "Ошибка",
+                    "Длительность, мс",
+                ]
+            )
+            for r in results:
+                writer.writerow(
+                    [
+                        r.checked_at.strftime("%Y-%m-%d"),
+                        r.checked_at.strftime("%H:%M:%S"),
+                        r.site,
+                        r.ip,
+                        r.protocol or "-",
+                        r.code if r.code else "",
+                        r.error or "",
+                        r.duration_ms,
+                    ]
+                )
+        os.replace(tmp, path)
+    except Exception:
+        _safe_unlink(tmp)
+        raise
+
+
+def write_json_atomic(path: Path, results: list[CheckResult], meta: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "meta": meta,
+        "results": [
+            {
+                "site": r.site,
+                "datetime": r.checked_at.isoformat(timespec="seconds"),
+                "ip": r.ip,
+                "protocol": r.protocol,
+                "code": r.code,
+                "success": r.success,
+                "error": r.error,
+                "final_url": r.final_url,
+                "duration_ms": r.duration_ms,
+            }
+            for r in results
+        ],
+    }
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".json.tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        _safe_unlink(tmp)
+        raise
+
+
+def _safe_unlink(p: str) -> None:
+    try:
+        os.unlink(p)
+    except OSError:
+        pass
+
+
+# ---------- Загрузка списка сайтов ----------
+
+def load_sites_from_file(path: str) -> list[str]:
+    sites: list[str] = []
+    seen: set[str] = set()
+    with open(path, "r", encoding="utf-8-sig") as f:
+        for line in f:
+            n = normalize_site(line)
+            if n and n not in seen:
+                seen.add(n)
+                sites.append(n)
+    return sites
+
+
+def load_sites_from_text(text: str) -> list[str]:
+    sites: list[str] = []
+    seen: set[str] = set()
+    for chunk in text.replace(",", "\n").splitlines():
+        n = normalize_site(chunk)
+        if n and n not in seen:
+            seen.add(n)
+            sites.append(n)
+    return sites
+
+
+# ---------- Интерактивный выбор файла ----------
+
+def interactive_get_file() -> Optional[str]:
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        root.update()
+        try:
+            path = filedialog.askopenfilename(
+                title="Выберите файл со списком сайтов",
+                filetypes=[("Text/CSV", "*.txt *.csv"), ("All files", "*.*")],
+            )
+        finally:
+            root.destroy()
+        if path:
+            return path
+    except Exception as exc:  # noqa: BLE001
+        LOG.debug("GUI-диалог недоступен: %s", exc)
+
+    try:
+        return input("Введите путь к файлу со списком сайтов: ").strip() or None
+    except EOFError:
+        return None
+
+
+# ---------- CLI ----------
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="site_check",
+        description="Site Check v1.0 — асинхронная проверка доступности сайтов.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    src = p.add_mutually_exclusive_group()
+    src.add_argument("-f", "--file", help="Файл со списком сайтов (.txt/.csv)")
+    src.add_argument("-u", "--urls", help="Список сайтов через запятую или с новой строки")
+    p.add_argument("-o", "--output", default=None, help="Путь к CSV-отчёту")
+    p.add_argument("--json", action="store_true", help="Дополнительно сохранить JSON-отчёт")
+    p.add_argument("-t", "--timeout", type=float, default=DEFAULT_TIMEOUT,
+                   help="Таймаут на одну попытку, секунд")
+    p.add_argument("-c", "--concurrency", type=int, default=DEFAULT_CONCURRENCY,
+                   help="Число одновременных проверок")
+    p.add_argument("--limit", type=int, default=0,
+                   help="Обрезать список до N сайтов (0 — без ограничения)")
+    p.add_argument("--dns-timeout", type=float, default=DEFAULT_DNS_TIMEOUT,
+                   help="Таймаут одного DNS-запроса, секунд")
+    p.add_argument("--dns-lifetime", type=float, default=DEFAULT_DNS_LIFETIME,
+                   help="Общий лимит времени DNS-резолва, секунд")
+    p.add_argument("--max-redirects", type=int, default=DEFAULT_MAX_REDIRECTS,
+                   help="Максимум редиректов")
+    p.add_argument("--user-agent", default=USER_AGENT, help="Заголовок User-Agent")
+    p.add_argument("--debug-log", default=None,
+                   help="Путь к файлу отладочного лога (по умолчанию нет)")
+    p.add_argument("--no-gui", action="store_true",
+                   help="Не открывать tkinter-диалог, если файл не задан")
+    p.add_argument("-v", "--verbose", action="store_true", help="Подробный вывод")
+    p.add_argument("-q", "--quiet", action="store_true", help="Только итоги")
+    p.add_argument("--version", action="version", version="Site Check 1.0")
+    return p.parse_args(argv)
+
+
+# ---------- Основной сценарий ----------
+
+async def run_async(args: argparse.Namespace) -> int:
+    start_time = datetime.datetime.now()
+
+    # 1) Загрузка списка
+    if args.urls:
+        sites = load_sites_from_text(args.urls)
+        source = "Ручной ввод"
+    elif args.file:
+        sites = load_sites_from_file(args.file)
+        source = args.file
+    else:
+        if args.no_gui:
+            LOG.error("Не задан --file/--urls и указан --no-gui")
+            return 2
+        path = interactive_get_file()
+        if not path:
+            LOG.error("Файл не выбран")
+            return 2
+        sites = load_sites_from_file(path)
+        source = path
+
+    if not sites:
+        LOG.error("Список сайтов пуст или все строки отфильтрованы")
+        return 2
+
+    original_count = len(sites)
+    if args.limit and args.limit > 0 and len(sites) > args.limit:
+        LOG.warning("Список обрезан до %d сайтов (было %d)", args.limit, original_count)
+        sites = sites[: args.limit]
+
+    # 2) Конфигурация
+    dns_servers = await get_active_dns()
+    print("\n[КОНФИГУРАЦИЯ]")
+    print(f"    Источник        : {source}")
+    print(f"    Всего сайтов    : {len(sites)}"
+          + (f" (из {original_count})" if original_count != len(sites) else ""))
+    print(f"    DNS             : {dns_servers}")
+    print(f"    Таймаут/попытка : {args.timeout:.1f} с")
+    print(f"    Конкурентность  : {args.concurrency}")
+    print(f"    HTTP/2          : {'да' if HTTP2_AVAILABLE else 'нет (h2 не установлен)'}")
+    print(f"    Время запуска   : {start_time.strftime('%Y-%m-%d %H:%M:%S')}")
+    print()
+
+    # 3) Resolver и кэш
+    resolver = None
+    if DNSPYTHON_AVAILABLE:
+        try:
+            resolver = dns.asyncresolver.Resolver()
+            resolver.timeout = args.dns_timeout
+            resolver.lifetime = args.dns_lifetime
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("dnspython недоступен, fallback на socket: %s", exc)
+            resolver = None
+    else:
+        LOG.warning("dnspython не установлен — будем использовать системный DNS")
+
+    ip_cache: dict[str, str] = {}
+    sem = asyncio.Semaphore(args.concurrency)
+
+    client_kwargs = dict(
+        timeout=httpx.Timeout(args.timeout, connect=min(args.timeout, 5.0)),
+        limits=httpx.Limits(
+            max_connections=args.concurrency * 2,
+            max_keepalive_connections=args.concurrency,
+        ),
+        headers={"User-Agent": args.user_agent},
+        max_redirects=args.max_redirects,
+        http2=HTTP2_AVAILABLE,
+    )
+
+    results: list[Optional[CheckResult]] = [None] * len(sites)
+    completed = 0
+    lock = asyncio.Lock()
+
+    async def worker(idx: int, site: str) -> None:
+        nonlocal completed
+        result = await check_one(
+            site, client, sem, resolver, ip_cache, args.timeout, args.dns_timeout
+        )
+        results[idx] = result
+        async with lock:
+            completed += 1
+            current = completed
+        if not args.quiet:
+            print_progress(current, len(sites))
+
+    # 4) Запуск
+    print("[ПРОВЕРКА]")
+    try:
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            await asyncio.gather(*(worker(i, s) for i, s in enumerate(sites)))
+    finally:
+        if not args.quiet:
+            print()
+
+    end_time = datetime.datetime.now()
+    duration = end_time - start_time
+    final_results = [r for r in results if r is not None]
+    success = sum(1 for r in final_results if r.success)
+    errors = len(final_results) - success
+
+    # 5) Запись отчёта
+    if not args.output:
+        ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        args.output = f"site-check-report-{ts}.csv"
+    output_path = Path(args.output)
+
+    meta = {
+        "Источник": source,
+        "Всего сайтов": len(sites),
+        "Время запуска": start_time.strftime("%Y-%m-%d %H:%M:%S"),
+        "Время завершения": end_time.strftime("%Y-%m-%d %H:%M:%S"),
+        "Длительность": str(duration).split(".")[0],
+        "DNS-серверы": dns_servers,
+        "Таймаут (сек)": args.timeout,
+        "Конкурентность": args.concurrency,
+        "Успешных": success,
+        "Ошибочных": errors,
+    }
+
+    try:
+        write_csv_atomic(output_path, final_results, meta)
+        if args.json:
+            write_json_atomic(output_path.with_suffix(".json"), final_results, meta)
+    except Exception as exc:  # noqa: BLE001
+        LOG.error("Не удалось записать отчёт: %s", exc)
+        return 1
+
+    # 6) Итоги
+    print("\n[ИТОГИ ПРОВЕРКИ]")
+    print(f"    Время завершения  : {end_time.strftime('%Y-%m-%d %H:%M:%S')} "
+          f"(за {str(duration).split('.')[0]})")
+    print(f"    Проверено сайтов  : {len(final_results)}")
+    print(f"    Успешных ответов  : {success}")
+    print(f"    Ошибочных случаев : {errors}")
+    print(f"    Отчёт CSV         : {output_path}")
+    if args.json:
+        print(f"    Отчёт JSON        : {output_path.with_suffix('.json')}")
+    return 0
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = parse_args(argv)
+    setup_logging(
+        Path(args.debug_log) if args.debug_log else None,
+        verbose=args.verbose,
+        quiet=args.quiet,
+    )
+    try:
+        return asyncio.run(run_async(args))
+    except KeyboardInterrupt:
+        LOG.warning("Прервано пользователем")
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

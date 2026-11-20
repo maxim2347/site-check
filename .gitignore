@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.pyc
+site-check-report-*.csv
+site-check-report-*.json
+*.log
+sites*.txt
+legacy
