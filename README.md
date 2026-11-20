@@ -32,7 +32,7 @@ IP-адрес, протокол (HTTP/1.1 или HTTP/2) и код ответа,
 ## Установка
 
 ```bash
-git clone https://github.com/<ваш-логин>/site-check.git
+git clone https://github.com/maxim2347/site-check.git
 cd site-check
 
 python3 -m venv .venv
