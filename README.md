@@ -32,7 +32,7 @@ IP-адрес, протокол (HTTP/1.1 или HTTP/2) и код ответа,
 ## Установка
 
 ```bash
-git clone https://github.com/<ваш-логин>/site-check.git
+git clone https://github.com/maxim2347/site-check.git
 cd site-check
 
 python3 -m venv .venv
@@ -232,18 +232,3 @@ Systemd — unit-файл с теми же аргументами в `ExecStart`
 ## Лицензия
 
 MIT — см. файл `LICENSE`.
-
-## Вклад
-
-Issues и pull request'ы приветствуются. Для крупных изменений сначала
-откройте issue с описанием идеи.
-```
-
-Не забудьте после правок проверить, что версия печатается везде согласованно:
-
-```bash
-python site_check.py --version
-# Site Check 1.0
-```
-
-И что `USER_AGENT` уходит в запросах (видно в `--debug-log` или в заголовках проверяемого сервера).
