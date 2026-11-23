@@ -35,7 +35,7 @@ except ImportError:
 
 try:
     import dns.asyncresolver
-    import dns.exception
+    import dns.exception  # noqa: F401
     DNSPYTHON_AVAILABLE = True
 except ImportError:
     DNSPYTHON_AVAILABLE = False
@@ -166,19 +166,11 @@ async def resolve_ip(
     if host in cache:
         return cache[host]
 
-    if resolver is not None:
-        try:
-            answers = await asyncio.wait_for(resolver.resolve(host, "A"), timeout=timeout)
-            ips = [str(r) for r in answers]
-            if ips:
-                cache[host] = ips[0]
-                return ips[0]
-        except Exception as exc:  # noqa: BLE001
-            LOG.debug("dnspython не смог разрешить %s: %s", host, exc)
+    loop = asyncio.get_running_loop()
 
-    # Fallback через системный getaddrinfo (не блокирует event loop)
+    # 1) Системный getaddrinfo — libc/NSS. Работает с systemd-resolved,
+    #    Docker DNS, nscd, /etc/hosts, mDNS. Основной путь.
     try:
-        loop = asyncio.get_event_loop()
         infos = await asyncio.wait_for(
             loop.getaddrinfo(host, None, family=socket.AF_INET),
             timeout=timeout,
@@ -188,7 +180,28 @@ async def resolve_ip(
             cache[host] = ip
             return ip
     except Exception as exc:  # noqa: BLE001
-        LOG.debug("socket.getaddrinfo не смог разрешить %s: %s", host, exc)
+        LOG.debug(
+            "getaddrinfo не смог разрешить %s (%s): %s",
+            host, type(exc).__name__, exc,
+        )
+
+    # 2) dnspython — резерв, если системный резолвер не справился
+    if resolver is not None:
+        try:
+            answers = await asyncio.wait_for(
+                resolver.resolve(host, "A"),
+                timeout=timeout,
+            )
+            ips = [str(r) for r in answers]
+            if ips:
+                cache[host] = ips[0]
+                return ips[0]
+        except Exception as exc:  # noqa: BLE001
+            LOG.debug(
+                "dnspython не смог разрешить %s (%s): %s",
+                host, type(exc).__name__, exc,
+            )
+
     return "не найден"
 
 
@@ -209,7 +222,7 @@ async def _attempt(
     except asyncio.TimeoutError:
         return None, f"Таймаут {timeout:.0f}с"
     except (httpx.RequestError, httpx.TimeoutException) as exc:
-        return None, str(exc) or type(exc).__name__
+         return None, f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
 
 
 async def check_one(
@@ -413,10 +426,17 @@ def interactive_get_file() -> Optional[str]:
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        prog="site_check",
         description=f"Site Check v{__version__} — асинхронная проверка доступности сайтов.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        prog="site_check",
+        formatter_class= lambda prog: argparse.ArgumentDefaultsHelpFormatter(
+            prog, width=120, max_help_position=40
+        ),
     )
+    def positive_int(value: str) -> int:
+        n = int(value)
+        if n < 1:
+            raise argparse.ArgumentTypeError("должно быть >= 1")
+        return n
     src = p.add_mutually_exclusive_group()
     src.add_argument("-f", "--file", help="Файл со списком сайтов (.txt/.csv)")
     src.add_argument("-u", "--urls", help="Список сайтов через запятую или с новой строки")
@@ -424,8 +444,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--json", action="store_true", help="Дополнительно сохранить JSON-отчёт")
     p.add_argument("-t", "--timeout", type=float, default=DEFAULT_TIMEOUT,
                    help="Таймаут на одну попытку, секунд")
-    p.add_argument("-c", "--concurrency", type=int, default=DEFAULT_CONCURRENCY,
-                   help="Число одновременных проверок")
+    p.add_argument("-c", "--concurrency", type=positive_int, default=DEFAULT_CONCURRENCY, metavar="",
+                   help="Число одновременных проверок (>= 1)")
     p.add_argument("--limit", type=int, default=0,
                    help="Обрезать список до N сайтов (0 — без ограничения)")
     p.add_argument("--dns-timeout", type=float, default=DEFAULT_DNS_TIMEOUT,
@@ -439,6 +459,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                    help="Путь к файлу отладочного лога (по умолчанию нет)")
     p.add_argument("--no-gui", action="store_true",
                    help="Не открывать tkinter-диалог, если файл не задан")
+    p.add_argument("--progress", action=argparse.BooleanOptionalAction, default=None, 
+                    help="Прогресс-бар (по умолчанию вкл., в -v и -q выкл.)")
     p.add_argument("-v", "--verbose", action="store_true", help="Подробный вывод")
     p.add_argument("-q", "--quiet", action="store_true", help="Только итоги")
     p.add_argument("--version", action="version", version=f"Site Check {__version__}")
@@ -476,27 +498,41 @@ async def run_async(args: argparse.Namespace) -> int:
     if args.limit and args.limit > 0 and len(sites) > args.limit:
         LOG.warning("Список обрезан до %d сайтов (было %d)", args.limit, original_count)
         sites = sites[: args.limit]
+     
+    if args.debug_log == "":
+        LOG.error("--debug-log: путь не может быть пустым")
+        return 2
 
     # 2) Конфигурация
     dns_servers = await get_active_dns()
-    print("\n[КОНФИГУРАЦИЯ]")
-    print(f"    Источник        : {source}")
-    print(f"    Всего сайтов    : {len(sites)}"
-          + (f" (из {original_count})" if original_count != len(sites) else ""))
-    print(f"    DNS             : {dns_servers}")
-    print(f"    Таймаут/попытка : {args.timeout:.1f} с")
-    print(f"    Конкурентность  : {args.concurrency}")
-    print(f"    HTTP/2          : {'да' if HTTP2_AVAILABLE else 'нет (h2 не установлен)'}")
-    print(f"    Время запуска   : {start_time.strftime('%Y-%m-%d %H:%M:%S')}")
-    print()
+    if not args.quiet:
+        print("\n[КОНФИГУРАЦИЯ]")
+        print(f"    Источник        : {source}")
+        print(f"    Всего сайтов    : {len(sites)}"
+            + (f" (из {original_count})" if original_count != len(sites) else ""))
+        print(f"    DNS             : {dns_servers}")
+        print(f"    Таймаут/попытка : {args.timeout:.1f} с")
+        print(f"    Конкурентность  : {args.concurrency}")
+        print(f"    HTTP/2          : {'да' if HTTP2_AVAILABLE else 'нет (h2 не установлен)'}")
+        print(f"    Время запуска   : {start_time.strftime('%Y-%m-%d %H:%M:%S')}")
+        print()
 
     # 3) Resolver и кэш
     resolver = None
+   
+    if args.progress is None:
+        show_progress = not (args.quiet or args.verbose)
+    else:
+        show_progress = args.progress
+    
     if DNSPYTHON_AVAILABLE:
         try:
             resolver = dns.asyncresolver.Resolver()
             resolver.timeout = args.dns_timeout
             resolver.lifetime = args.dns_lifetime
+            if not getattr(resolver, "nameservers", None):
+                LOG.warning("У dnspython-резолвера нет nameservers — используем только socket")
+                resolver = None
         except Exception as exc:  # noqa: BLE001
             LOG.warning("dnspython недоступен, fallback на socket: %s", exc)
             resolver = None
@@ -530,16 +566,17 @@ async def run_async(args: argparse.Namespace) -> int:
         async with lock:
             completed += 1
             current = completed
-        if not args.quiet:
+        if show_progress:
             print_progress(current, len(sites))
 
     # 4) Запуск
-    print("[ПРОВЕРКА]")
+    if not args.quiet:
+        print("[ПРОВЕРКА]")
     try:
         async with httpx.AsyncClient(**client_kwargs) as client:
             await asyncio.gather(*(worker(i, s) for i, s in enumerate(sites)))
     finally:
-        if not args.quiet:
+        if show_progress:
             print()
 
     end_time = datetime.datetime.now()
@@ -576,16 +613,17 @@ async def run_async(args: argparse.Namespace) -> int:
         return 1
 
     # 6) Итоги
-    print("\n[ИТОГИ ПРОВЕРКИ]")
-    print(f"    Время завершения  : {end_time.strftime('%Y-%m-%d %H:%M:%S')} "
-          f"(за {str(duration).split('.')[0]})")
-    print(f"    Проверено сайтов  : {len(final_results)}")
-    print(f"    Успешных ответов  : {success}")
-    print(f"    Ошибочных случаев : {errors}")
-    print(f"    Отчёт CSV         : {output_path}")
-    if args.json:
-        print(f"    Отчёт JSON        : {output_path.with_suffix('.json')}")
-    return 0
+    if not args.quiet:
+        print("\n[ИТОГИ ПРОВЕРКИ]")
+        print(f"    Время завершения  : {end_time.strftime('%Y-%m-%d %H:%M:%S')} "
+            f"(за {str(duration).split('.')[0]})")
+        print(f"    Проверено сайтов  : {len(final_results)}")
+        print(f"    Успешных ответов  : {success}")
+        print(f"    Ошибочных случаев : {errors}")
+        print(f"    Отчёт CSV         : {output_path}")
+        if args.json:
+            print(f"    Отчёт JSON        : {output_path.with_suffix('.json')}")
+        return 0
 
 
 def main(argv: Optional[list[str]] = None) -> int:
