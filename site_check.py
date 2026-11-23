@@ -49,7 +49,7 @@ DEFAULT_DNS_TIMEOUT = 2.0
 DEFAULT_DNS_LIFETIME = 5.0
 DEFAULT_MAX_REDIRECTS = 10
 SUCCESS_RANGE = range(200, 400)
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 USER_AGENT = f"SiteCheck/{__version__} (+https://github.com/maxim2347/site-check)"
 
 LOG = logging.getLogger("site_check")
@@ -464,6 +464,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("-v", "--verbose", action="store_true", help="Подробный вывод")
     p.add_argument("-q", "--quiet", action="store_true", help="Только итоги")
     p.add_argument("--version", action="version", version=f"Site Check {__version__}")
+    p.add_argument("--insecure", action="store_true",
+               help="Отключить проверку SSL-сертификатов (небезопасно!)")
     return p.parse_args(argv)
 
 
@@ -551,6 +553,7 @@ async def run_async(args: argparse.Namespace) -> int:
         headers={"User-Agent": args.user_agent},
         max_redirects=args.max_redirects,
         http2=HTTP2_AVAILABLE,
+        verify=not args.insecure,
     )
 
     results: list[Optional[CheckResult]] = [None] * len(sites)
@@ -623,7 +626,7 @@ async def run_async(args: argparse.Namespace) -> int:
         print(f"    Отчёт CSV         : {output_path}")
         if args.json:
             print(f"    Отчёт JSON        : {output_path.with_suffix('.json')}")
-        return 0
+    return 0
 
 
 def main(argv: Optional[list[str]] = None) -> int:
