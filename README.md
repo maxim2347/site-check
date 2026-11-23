@@ -22,6 +22,7 @@ IP-адрес, протокол (HTTP/1.1 или HTTP/2) и код ответа,
 - Логирование через `logging`, режим `--debug-log` и `--verbose`.
 - Интерактивный выбор файла через `tkinter` (если доступен) или ввод пути.
 - CLI-флаги для использования в cron, CI и systemd.
+- Добавлени для проверки пользовательских сертификатов
 
 ## Требования
 
@@ -117,13 +118,16 @@ python site_check.py --no-gui -f /etc/site-check/sites.txt \
 | `--dns-timeout` | `2.0` | Таймаут одного DNS-запроса, сек |
 | `--dns-lifetime` | `5.0` | Общий лимит DNS-резолва, сек |
 | `--max-redirects` | `10` | Максимум редиректов |
-| `--user-agent` | `SiteCheck/1.0 ...` | Заголовок `User-Agent` |
+| `--user-agent` | `SiteCheck/ ...` | Заголовок `User-Agent` |
 | `--debug-log` | — | Путь к отладочному логу |
 | `--no-gui` | выкл | Не открывать `tkinter` |
 | `-v, --verbose` | выкл | Подробный вывод |
 | `-q, --quiet` | выкл | Только итоги |
 | `--version` | — | Версия |
 | `-h, --help` | — | Справка |
+| `--progress \ --no-progress` | вкл | Прогресс-бар (по умолчанию вкл., в -v и -q выкл.) |
+| `--insecure` | выкл |	Отключить проверку SSL-сертификатов (небезопасно) |
+| `--ca-add` | —	| Файл или папка с доп. CA (PEM/CRT/CER). Можно несколько раз |
 
 ## Формат входного файла
 
@@ -219,6 +223,21 @@ Cron — каждый час:
 
 Systemd — unit-файл с теми же аргументами в `ExecStart`, `Restart=on-failure`,
 `Type=oneshot` + `OnCalendar=hourly` в `.timer`.
+
+## Работа с  сертификатами
+По умолчанию проверка SSL включена и использует корневой набор certifi.
+Для сайтов, подписанных другими сертификатами, скачайте корневой сертификат и
+укажите папку с ним:
+
+```bash
+curl -k https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt \
+     -o certs/russian_trusted_root_ca.pem
+python site_check.py -f sites.txt --ca-add certs/
+```
+
+Для самоподписанных сертификатов — `--ca-add path/to/cert.pem.`
+Флаг `--insecure` полностью отключает проверку и должен использоваться
+только в доверенной среде.
 
 ## Ограничения
 

@@ -6,3 +6,4 @@ site-check-report-*.json
 *.log
 sites*.txt
 legacy
+reports

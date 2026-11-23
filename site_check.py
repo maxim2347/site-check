@@ -23,6 +23,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit, urlunsplit
+import ssl
+import certifi
 
 import httpx
 
@@ -43,13 +45,15 @@ except ImportError:
 
 # ---------- Константы и логгер ----------
 
+__version__ = "1.1.0"
 DEFAULT_TIMEOUT = 10.0
 DEFAULT_CONCURRENCY = 20
 DEFAULT_DNS_TIMEOUT = 2.0
 DEFAULT_DNS_LIFETIME = 5.0
 DEFAULT_MAX_REDIRECTS = 10
+DEFAULT_REPORTS_DIR = Path("reports")
+
 SUCCESS_RANGE = range(200, 400)
-__version__ = "1.0.2"
 USER_AGENT = f"SiteCheck/{__version__} (+https://github.com/maxim2347/site-check)"
 
 LOG = logging.getLogger("site_check")
@@ -140,6 +144,59 @@ def setup_logging(debug_log: Optional[Path], verbose: bool, quiet: bool) -> None
         fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
         LOG.addHandler(fh)
 
+# ---------- SSL / CA ----------
+
+CA_EXTENSIONS = ("*.pem", "*.crt", "*.cer")
+
+def build_ssl_context(ca_paths: list[str]) -> ssl.SSLContext:
+    """
+    Создаёт SSL-контекст: стандартные CA (certifi) + все сертификаты из ca_paths.
+
+    Каждый элемент ca_paths — либо файл с PEM-сертификатом, либо папка,
+    из которой загружаются все *.pem/*.crt/*.cer. Ошибки в отдельных
+    файлах логируются и не прерывают загрузку остальных.
+    """
+    ctx = ssl.create_default_context(cafile=certifi.where())
+
+    loaded = 0
+    failed: list[tuple[str, str]] = []
+
+    for ca_path in ca_paths:
+        p = Path(ca_path).expanduser()
+        if not p.exists():
+            raise FileNotFoundError(f"Путь к CA не найден: {ca_path}")
+
+        if p.is_dir():
+            files: list[Path] = []
+            for pattern in CA_EXTENSIONS:
+                files.extend(p.glob(pattern))
+            files = sorted(set(files))
+            if not files:
+                raise ValueError(
+                    f"В папке {ca_path} нет сертификатов ({', '.join(CA_EXTENSIONS)})"
+                )
+        elif p.is_file():
+            files = [p]
+        else:
+            raise ValueError(f"Не файл и не папка: {ca_path}")
+
+        for f in files:
+            try:
+                ctx.load_verify_locations(cafile=str(f))
+                loaded += 1
+                LOG.debug("Загружен дополнительный CA: %s", f)
+            except Exception as exc:  # noqa: BLE001
+                failed.append((str(f), str(exc)))
+                LOG.warning("Не удалось загрузить CA %s: %s", f, exc)
+
+    if loaded == 0:
+        raise RuntimeError(
+            f"Не загружено ни одного сертификата "
+            f"(пути: {', '.join(ca_paths)}; ошибки: {len(failed)})"
+        )
+
+    LOG.info("Дополнительных CA: загружено %d, ошибок %d", loaded, len(failed))
+    return ctx
 
 # ---------- DNS ----------
 
@@ -466,6 +523,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--version", action="version", version=f"Site Check {__version__}")
     p.add_argument("--insecure", action="store_true",
                help="Отключить проверку SSL-сертификатов (небезопасно!)")
+    p.add_argument("--ca-add", action="append", default=[], metavar="PATH", 
+                help="Файл или папка с дополнительными CA (PEM/CRT/CER). Можно несколько раз.")
     return p.parse_args(argv)
 
 
@@ -544,6 +603,23 @@ async def run_async(args: argparse.Namespace) -> int:
     ip_cache: dict[str, str] = {}
     sem = asyncio.Semaphore(args.concurrency)
 
+    # 3.5) Проверка сертификатов
+    if args.insecure:
+        if args.ca_add:
+            LOG.warning(
+                "--insecure отключает проверку сертификатов, "
+                "--ca-add игнорируется"
+            )
+        verify_setting: bool | ssl.SSLContext = False
+    elif args.ca_add:
+        try:
+            verify_setting = build_ssl_context(args.ca_add)
+        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+            LOG.error("Ошибка --ca-add: %s", exc)
+            return 2
+    else:
+        verify_setting = True
+
     client_kwargs = dict(
         timeout=httpx.Timeout(args.timeout, connect=min(args.timeout, 5.0)),
         limits=httpx.Limits(
@@ -553,7 +629,7 @@ async def run_async(args: argparse.Namespace) -> int:
         headers={"User-Agent": args.user_agent},
         max_redirects=args.max_redirects,
         http2=HTTP2_AVAILABLE,
-        verify=not args.insecure,
+        verify=verify_setting,
     )
 
     results: list[Optional[CheckResult]] = [None] * len(sites)
@@ -591,7 +667,7 @@ async def run_async(args: argparse.Namespace) -> int:
     # 5) Запись отчёта
     if not args.output:
         ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        args.output = f"site-check-report-{ts}.csv"
+        args.output = DEFAULT_REPORTS_DIR / f"site-check-report-{ts}.csv"
     output_path = Path(args.output)
 
     meta = {
@@ -601,6 +677,11 @@ async def run_async(args: argparse.Namespace) -> int:
         "Время завершения": end_time.strftime("%Y-%m-%d %H:%M:%S"),
         "Длительность": str(duration).split(".")[0],
         "DNS-серверы": dns_servers,
+        "Проверка SSL": (
+            "отключена" if args.insecure
+            else f"доп. CA: {', '.join(args.ca_add)}" if args.ca_add
+            else "стандартная"
+        ),
         "Таймаут (сек)": args.timeout,
         "Конкурентность": args.concurrency,
         "Успешных": success,
