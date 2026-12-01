@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Site Check v1.0 — асинхронная утилита проверки доступности сайтов.
+Site Check — асинхронная утилита проверки доступности сайтов.
 
 Проверяет список доменов параллельно, определяет IP, протокол (HTTP/1.1
 или HTTP/2) и код ответа, сохраняет отчёт в CSV (utf-8-sig, ';') и
@@ -530,7 +530,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description=f"Site Check v{__version__} — асинхронная проверка доступности сайтов.",
         prog="site_check",
-        formatter_class= lambda prog: argparse.ArgumentDefaultsHelpFormatter(
+        formatter_class=lambda prog: argparse.ArgumentDefaultsHelpFormatter(
             prog, width=120, max_help_position=40
         ),
     )
@@ -771,6 +771,7 @@ async def run_async(args: argparse.Namespace) -> int:
         print(f"    Отчёт CSV               : {output_path}")
         if args.json:
             print(f"    Отчёт JSON              : {output_path.with_suffix('.json')}")
+    return 0
 
 
 def main(argv: Optional[list[str]] = None) -> int:
