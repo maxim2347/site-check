@@ -375,68 +375,84 @@ def classify_result(r: CheckResult) -> str:
 
 # ---------- Запись отчётов ----------
 
-def write_csv_atomic(path: Path, results: list[CheckResult], meta: dict) -> None:
+def write_csv_atomic(
+    path: Path,
+    results: list[CheckResult],
+    meta: dict,
+    with_meta: bool = True,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".csv.tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as f:
-            for key, value in meta.items():
-                f.write(f"# {key}: {value}\n")
-            f.write("\n")
+            # Метаданные — в первой колонке, каждая строка начинается с '#'
+            if with_meta:
+                for key, value in meta.items():
+                    f.write(f"# {key}: {value}\n")
+                # Разделитель: две пустые ячейки, чтобы визуально
+                # отделить мету от таблицы
+                f.write(";\n")
+
             writer = csv.writer(f, delimiter=";", quoting=csv.QUOTE_MINIMAL)
-            writer.writerow(
-                [
-                    "Дата",
-                    "Время",
-                    "Длительность(мс)",
-                    "Сайт",
-                    "IP-адрес",
-                    "Протокол",
-                    "Код ответа",
-                    "Класс",
-                    "Ошибка",
-                ]
-            )
+
+            headers = [
+                "Дата",
+                "Время",
+                "Длительность(мс)",
+                "Сайт",
+                "IP-адрес",
+                "Протокол",
+                "Код ответа",
+                "Класс",
+                "Ошибка",
+            ]
+            # Если есть мета — данные сдвигаются на колонку вправо,
+            # чтобы колонка A оставалась «колонкой меты»
+            prefix = [""] if with_meta else []
+
+            writer.writerow(prefix + headers)
             for r in results:
-                writer.writerow(
-                    [
-                        r.checked_at.strftime("%Y-%m-%d"),
-                        r.checked_at.strftime("%H:%M:%S"),
-                        r.duration_ms,
-                        r.site,
-                        r.ip,
-                        r.protocol or "-",
-                        r.code if r.code else "",
-                        classify_result(r),
-                        r.error or "",
-                    ]
-                )
+                writer.writerow(prefix + [
+                    r.checked_at.strftime("%Y-%m-%d"),
+                    r.checked_at.strftime("%H:%M:%S"),
+                    r.duration_ms,
+                    r.site,
+                    r.ip,
+                    r.protocol or "-",
+                    r.code if r.code else "",
+                    classify_result(r),
+                    r.error or "",
+                ])
         os.replace(tmp, path)
     except Exception:
         _safe_unlink(tmp)
         raise
 
 
-def write_json_atomic(path: Path, results: list[CheckResult], meta: dict) -> None:
+def write_json_atomic(
+    path: Path,
+    results: list[CheckResult],
+    meta: Optional[dict],
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "meta": meta,
-        "results": [
-            {
-                "site": r.site,
-                "datetime": r.checked_at.isoformat(timespec="seconds"),
-                "ip": r.ip,
-                "protocol": r.protocol,
-                "code": r.code,
-                "status_class": classify_result(r),
-                "success": r.success,
-                "error": r.error,
-                "final_url": r.final_url,
-                "duration_ms": r.duration_ms,
-            }
-            for r in results
-        ],
-    }
+    payload = {}
+    if meta is not None:
+        payload["meta"] = meta
+    payload["results"] = [
+        {
+            "site": r.site,
+            "datetime": r.checked_at.isoformat(timespec="seconds"),
+            "ip": r.ip,
+            "protocol": r.protocol,
+            "code": r.code,
+            "success": r.success,
+            "error": r.error,
+            "final_url": r.final_url,
+            "duration_ms": r.duration_ms,
+            "status_class": classify_result(r),
+        }
+        for r in results
+    ]
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".json.tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -529,33 +545,34 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("-o", "--output", default=None, help="Путь к CSV-отчёту")
     p.add_argument("--json", action="store_true", help="Дополнительно сохранить JSON-отчёт")
     p.add_argument("-t", "--timeout", type=float, default=DEFAULT_TIMEOUT,
-                   help="Таймаут на одну попытку, секунд")
+                    help="Таймаут на одну попытку, секунд")
     p.add_argument("-c", "--concurrency", type=positive_int, default=DEFAULT_CONCURRENCY,
-                   help="Число одновременных проверок (>= 1)")
+                    help="Число одновременных проверок (>= 1)")
     p.add_argument("--limit", type=int, default=0,
-                   help="Обрезать список до N сайтов (0 — без ограничения)")
+                    help="Обрезать список до N сайтов (0 — без ограничения)")
     p.add_argument("--dns-timeout", type=float, default=DEFAULT_DNS_TIMEOUT,
-                   help="Таймаут одного DNS-запроса, секунд")
+                    help="Таймаут одного DNS-запроса, секунд")
     p.add_argument("--dns-lifetime", type=float, default=DEFAULT_DNS_LIFETIME,
-                   help="Общий лимит времени DNS-резолва, секунд")
+                    help="Общий лимит времени DNS-резолва, секунд")
     p.add_argument("--max-redirects", type=int, default=DEFAULT_MAX_REDIRECTS,
-                   help="Максимум редиректов")
+                    help="Максимум редиректов")
     p.add_argument("--user-agent", default=USER_AGENT, help="Заголовок User-Agent")
     p.add_argument("--debug-log", default=None,
-                   help="Путь к файлу отладочного лога (по умолчанию нет)")
+                    help="Путь к файлу отладочного лога (по умолчанию нет)")
     p.add_argument("--no-gui", action="store_true",
-                   help="Не открывать tkinter-диалог, если файл не задан")
+                    help="Не открывать tkinter-диалог, если файл не задан")
     p.add_argument("--progress", action=argparse.BooleanOptionalAction, default=None, 
                     help="Прогресс-бар (по умолчанию вкл., в -v и -q выкл.)")
     p.add_argument("-v", "--verbose", action="store_true", help="Подробный вывод")
     p.add_argument("-q", "--quiet", action="store_true", help="Только итоги")
     p.add_argument("--version", action="version", version=f"Site Check {__version__}")
     p.add_argument("--insecure", action="store_true",
-               help="Отключить проверку SSL-сертификатов (небезопасно!)")
+                    help="Отключить проверку SSL-сертификатов (небезопасно!)")
     p.add_argument("--ca-add", action="append", default=[], metavar="PATH", 
-                help="Файл или папка с дополнительными CA (PEM/CRT/CER). Можно несколько раз.")
+                    help="Файл или папка с дополнительными CA (PEM/CRT/CER). Можно несколько раз.")
+    p.add_argument("--meta", action=argparse.BooleanOptionalAction, default=True,
+                    help="Включать метаданные в CSV-отчёт (по умолчанию вкл.)",)
     return p.parse_args(argv)
-
 
 # ---------- Основной сценарий ----------
 
@@ -724,9 +741,15 @@ async def run_async(args: argparse.Namespace) -> int:
         meta["Прочее"] = categories["other"]
 
     try:
-        write_csv_atomic(output_path, final_results, meta)
+        write_csv_atomic(
+            output_path, final_results, meta, with_meta=args.meta,
+        )
         if args.json:
-            write_json_atomic(output_path.with_suffix(".json"), final_results, meta)
+            write_json_atomic(
+                output_path.with_suffix(".json"),
+                final_results,
+                meta if args.meta else None,
+            )
     except Exception as exc:  # noqa: BLE001
         LOG.error("Не удалось записать отчёт: %s", exc)
         return 1
