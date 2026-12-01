@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit, urlunsplit
+from collections import Counter
 import ssl
 import certifi
 
@@ -45,9 +46,9 @@ except ImportError:
 
 # ---------- Константы и логгер ----------
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 DEFAULT_TIMEOUT = 10.0
-DEFAULT_CONCURRENCY = 20
+DEFAULT_CONCURRENCY = 10
 DEFAULT_DNS_TIMEOUT = 2.0
 DEFAULT_DNS_LIFETIME = 5.0
 DEFAULT_MAX_REDIRECTS = 10
@@ -65,7 +66,7 @@ LOG = logging.getLogger("site_check")
 class CheckResult:
     site: str
     checked_at: datetime.datetime = field(default_factory=datetime.datetime.now)
-    ip: str = "не найден"
+    ip: str = "not_found"
     protocol: str = ""
     code: int = 0
     success: bool = False
@@ -219,7 +220,7 @@ async def resolve_ip(
     timeout: float,
 ) -> str:
     if not host:
-        return "не найден"
+        return "not_found"
     if host in cache:
         return cache[host]
 
@@ -259,7 +260,7 @@ async def resolve_ip(
                 host, type(exc).__name__, exc,
             )
 
-    return "не найден"
+    return "not_found"
 
 
 # ---------- HTTP-проверка ----------
@@ -346,6 +347,31 @@ def print_progress(done: int, total: int) -> None:
     sys.stdout.write(f"\r[{bar}] {percent}% ({done} из {total})")
     sys.stdout.flush()
 
+# ---------- Классификация кодов ответа ----------
+
+def classify_result(r: CheckResult) -> str:
+    """
+    Категория результата для сводной статистики.
+
+    Возвращает один из ключей:
+      * no_response  — ответа нет (timeout, DNS, TLS, сеть);
+      * rate_limited — 429 Too Many Requests;
+      * 2xx, 3xx, 4xx, 5xx — стандартные классы;
+      * other        — 1xx и всё, что не попало выше (редкость).
+    """
+    if not r.code:
+        return "no_response"
+    if r.code == 429:
+        return "rate_limited"
+    if 200 <= r.code < 300:
+        return "2xx"
+    if 300 <= r.code < 400:
+        return "3xx"
+    if 400 <= r.code < 500:
+        return "4xx"
+    if 500 <= r.code < 600:
+        return "5xx"
+    return "other"
 
 # ---------- Запись отчётов ----------
 
@@ -362,12 +388,13 @@ def write_csv_atomic(path: Path, results: list[CheckResult], meta: dict) -> None
                 [
                     "Дата",
                     "Время",
+                    "Длительность(мс)",
                     "Сайт",
                     "IP-адрес",
                     "Протокол",
                     "Код ответа",
+                    "Класс",
                     "Ошибка",
-                    "Длительность, мс",
                 ]
             )
             for r in results:
@@ -375,12 +402,13 @@ def write_csv_atomic(path: Path, results: list[CheckResult], meta: dict) -> None
                     [
                         r.checked_at.strftime("%Y-%m-%d"),
                         r.checked_at.strftime("%H:%M:%S"),
+                        r.duration_ms,
                         r.site,
                         r.ip,
                         r.protocol or "-",
                         r.code if r.code else "",
+                        classify_result(r),
                         r.error or "",
-                        r.duration_ms,
                     ]
                 )
         os.replace(tmp, path)
@@ -400,6 +428,7 @@ def write_json_atomic(path: Path, results: list[CheckResult], meta: dict) -> Non
                 "ip": r.ip,
                 "protocol": r.protocol,
                 "code": r.code,
+                "status_class": classify_result(r),
                 "success": r.success,
                 "error": r.error,
                 "final_url": r.final_url,
@@ -501,7 +530,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--json", action="store_true", help="Дополнительно сохранить JSON-отчёт")
     p.add_argument("-t", "--timeout", type=float, default=DEFAULT_TIMEOUT,
                    help="Таймаут на одну попытку, секунд")
-    p.add_argument("-c", "--concurrency", type=positive_int, default=DEFAULT_CONCURRENCY, metavar="",
+    p.add_argument("-c", "--concurrency", type=positive_int, default=DEFAULT_CONCURRENCY,
                    help="Число одновременных проверок (>= 1)")
     p.add_argument("--limit", type=int, default=0,
                    help="Обрезать список до N сайтов (0 — без ограничения)")
@@ -661,8 +690,7 @@ async def run_async(args: argparse.Namespace) -> int:
     end_time = datetime.datetime.now()
     duration = end_time - start_time
     final_results = [r for r in results if r is not None]
-    success = sum(1 for r in final_results if r.success)
-    errors = len(final_results) - success
+    categories = Counter(classify_result(r) for r in final_results)
 
     # 5) Запись отчёта
     if not args.output:
@@ -684,9 +712,16 @@ async def run_async(args: argparse.Namespace) -> int:
         ),
         "Таймаут (сек)": args.timeout,
         "Конкурентность": args.concurrency,
-        "Успешных": success,
-        "Ошибочных": errors,
+        "Всего проверено": len(final_results),
+        "Доступны (2xx)": categories.get("2xx", 0),
+        "Перенаправление (3xx)": categories.get("3xx", 0),
+        "Ограничение (429)": categories.get("rate_limited", 0),
+        "Ошибка клиента (4xx)": categories.get("4xx", 0),
+        "Ошибка сервера (5xx)": categories.get("5xx", 0),
+        "Нет ответа": categories.get("no_response", 0),
     }
+    if categories.get("other", 0):
+        meta["Прочее"] = categories["other"]
 
     try:
         write_csv_atomic(output_path, final_results, meta)
@@ -699,15 +734,20 @@ async def run_async(args: argparse.Namespace) -> int:
     # 6) Итоги
     if not args.quiet:
         print("\n[ИТОГИ ПРОВЕРКИ]")
-        print(f"    Время завершения  : {end_time.strftime('%Y-%m-%d %H:%M:%S')} "
-            f"(за {str(duration).split('.')[0]})")
-        print(f"    Проверено сайтов  : {len(final_results)}")
-        print(f"    Успешных ответов  : {success}")
-        print(f"    Ошибочных случаев : {errors}")
-        print(f"    Отчёт CSV         : {output_path}")
+        print(f"    Время завершения        : {end_time.strftime('%Y-%m-%d %H:%M:%S')} "
+              f"(за {str(duration).split('.')[0]})")
+        print(f"    Всего проверено         : {len(final_results)}")
+        print(f"      Доступны (2xx)        : {categories.get('2xx', 0)}")
+        print(f"      Перенаправление (3xx) : {categories.get('3xx', 0)}")
+        print(f"      Ограничение (429)     : {categories.get('rate_limited', 0)}")
+        print(f"      Ошибка клиента (4xx)  : {categories.get('4xx', 0)}")
+        print(f"      Ошибка сервера (5xx)  : {categories.get('5xx', 0)}")
+        print(f"      Нет ответа            : {categories.get('no_response', 0)}")
+        if categories.get("other", 0):
+            print(f"      Прочее                : {categories['other']}")
+        print(f"    Отчёт CSV               : {output_path}")
         if args.json:
-            print(f"    Отчёт JSON        : {output_path.with_suffix('.json')}")
-    return 0
+            print(f"    Отчёт JSON              : {output_path.with_suffix('.json')}")
 
 
 def main(argv: Optional[list[str]] = None) -> int:
