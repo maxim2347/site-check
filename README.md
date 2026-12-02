@@ -1,4 +1,7 @@
-# Site Check
+# Site Check 
+[![Release](https://img.shields.io/github/v/release/maxim2347/site-check?label=latest)](https://github.com/maxim2347/site-check/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 
 Асинхронная утилита командной строки для параллельной проверки доступности
 веб-ресурсов. Читает список доменов из файла или аргумента, определяет
@@ -36,6 +39,10 @@ IP-адрес, протокол (HTTP/1.1 или HTTP/2) и код ответа,
   `certifi` (идёт транзитивно с `httpx`)
 
 ## Установка
+
+Скачать готовый исполняемый файл: [Releases → latest](https://github.com/maxim2347/site-check/releases/latest)
+
+Запуск в окружении Python:
 
 ```bash
 git clone https://github.com/maxim2347/site-check.git
@@ -294,7 +301,3 @@ python site_check.py -f sites.txt --ca-add certs/
   внутри группы.
 - Опциональный сбор HTTP-заголовков ответа (`--headers-keep` / `--headers-all`)
   в отдельный `*.headers.json`.
-
-## Лицензия
-
-MIT — см. файл `LICENSE`.

@@ -128,7 +128,13 @@ def extract_hostname(site: str) -> Optional[str]:
 # ---------- Логирование ----------
 
 def setup_logging(debug_log: Optional[Path], verbose: bool, quiet: bool) -> None:
-    LOG.setLevel(logging.DEBUG if verbose else logging.INFO)
+    # Логгер должен пропускать всё, что нужно хотя бы одному хендлеру.
+    # Если задан --debug-log, DEBUG-сообщения должны доходить до файла,
+    # даже когда -v не указан.
+    logger_level = logging.DEBUG if (verbose or debug_log is not None) else logging.INFO
+    LOG.setLevel(logger_level)
+    LOG.propagate = False   # чтобы сообщения не дублировались через root
+
     LOG.handlers.clear()
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S")
 
@@ -137,6 +143,10 @@ def setup_logging(debug_log: Optional[Path], verbose: bool, quiet: bool) -> None
         ch.setLevel(logging.DEBUG if verbose else logging.WARNING)
         ch.setFormatter(fmt)
         LOG.addHandler(ch)
+
+    if debug_log:
+        if debug_log.is_dir():
+            raise ValueError(f"{debug_log} это директория, нужен путь к файлу!")
 
     if debug_log:
         debug_log.parent.mkdir(parents=True, exist_ok=True)
@@ -534,11 +544,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             prog, width=120, max_help_position=40
         ),
     )
+
     def positive_int(value: str) -> int:
         n = int(value)
         if n < 1:
             raise argparse.ArgumentTypeError("должно быть >= 1")
         return n
+    
     src = p.add_mutually_exclusive_group()
     src.add_argument("-f", "--file", help="Файл со списком сайтов (.txt/.csv)")
     src.add_argument("-u", "--urls", help="Список сайтов через запятую или с новой строки")
@@ -578,7 +590,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 async def run_async(args: argparse.Namespace) -> int:
     start_time = datetime.datetime.now()
-
+    
     # 1) Загрузка списка
     if args.urls:
         sites = load_sites_from_text(args.urls)
@@ -605,10 +617,6 @@ async def run_async(args: argparse.Namespace) -> int:
     if args.limit and args.limit > 0 and len(sites) > args.limit:
         LOG.warning("Список обрезан до %d сайтов (было %d)", args.limit, original_count)
         sites = sites[: args.limit]
-     
-    if args.debug_log == "":
-        LOG.error("--debug-log: путь не может быть пустым")
-        return 2
 
     # 2) Конфигурация
     dns_servers = await get_active_dns()
@@ -773,20 +781,22 @@ async def run_async(args: argparse.Namespace) -> int:
             print(f"    Отчёт JSON              : {output_path.with_suffix('.json')}")
     return 0
 
-
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
-    setup_logging(
+    try:
+        setup_logging(
         Path(args.debug_log) if args.debug_log else None,
         verbose=args.verbose,
         quiet=args.quiet,
-    )
+        )
+    except (ValueError, OSError) as exc:
+        print(f"Ошибка логирования: {exc}", file=sys.stderr)
+        return 2
     try:
         return asyncio.run(run_async(args))
     except KeyboardInterrupt:
         LOG.warning("Прервано пользователем")
         return 130
-
 
 if __name__ == "__main__":
     sys.exit(main())
