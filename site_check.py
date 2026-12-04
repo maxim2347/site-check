@@ -26,8 +26,10 @@ from urllib.parse import urlsplit, urlunsplit
 from collections import Counter
 import ssl
 import certifi
-
 import httpx
+import re
+from typing import Optional
+from urllib.parse import urlsplit, urlunsplit
 
 # Опциональные зависимости
 try:
@@ -76,8 +78,6 @@ class CheckResult:
 
 
 # ---------- Нормализация URL ----------
-
-def normalize_site(raw: str) -> Optional[str]:
     """
     Возвращает нормализованный URL или None, если строку нельзя использовать.
 
@@ -88,6 +88,12 @@ def normalize_site(raw: str) -> Optional[str]:
       * нестандартные схемы — отбрасываются;
       * порт сохраняется, если был указан.
     """
+# Домен: минимум 2 части через точку, только латиница/цифры/дефис, TLD от 2 символов
+DOMAIN_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$"
+)
+
+def normalize_site(raw: str) -> Optional[str]:
     if raw is None:
         return None
     s = raw.strip()
@@ -108,6 +114,11 @@ def normalize_site(raw: str) -> Optional[str]:
         host_ascii = host.encode("idna").decode("ascii").lower()
     except (UnicodeError, UnicodeDecodeError):
         return None
+
+    # Отсекаем всё, что не похоже на настоящий домен (слова без точек, пробелы, мусор)
+    if not DOMAIN_RE.match(host_ascii):
+        return None
+
     netloc = host_ascii
     try:
         if parts.port:
@@ -117,10 +128,10 @@ def normalize_site(raw: str) -> Optional[str]:
     path = parts.path or "/"
     return urlunsplit((parts.scheme.lower(), netloc, path, parts.query, ""))
 
-
 def extract_hostname(site: str) -> Optional[str]:
     try:
-        return urlsplit(site).hostname
+        host = urlsplit(site).hostname
+        return host if host and DOMAIN_RE.match(host) else None
     except ValueError:
         return None
 
@@ -482,27 +493,47 @@ def _safe_unlink(p: str) -> None:
 
 # ---------- Загрузка списка сайтов ----------
 
-def load_sites_from_file(path: str) -> list[str]:
-    sites: list[str] = []
-    seen: set[str] = set()
-    with open(path, "r", encoding="utf-8-sig") as f:
-        for line in f:
-            n = normalize_site(line)
-            if n and n not in seen:
-                seen.add(n)
-                sites.append(n)
-    return sites
-
-
 def load_sites_from_text(text: str) -> list[str]:
     sites: list[str] = []
     seen: set[str] = set()
-    for chunk in text.replace(",", "\n").splitlines():
+    # Заменяем запятые и точки с запятой на переносы строк (поддержка CSV)
+    for chunk in text.replace(",", "\n").replace(";", "\n").splitlines():
         n = normalize_site(chunk)
         if n and n not in seen:
             seen.add(n)
             sites.append(n)
     return sites
+
+def load_sites_from_file(path: str) -> list[str]:
+    for enc in ("utf-8-sig", "cp1251"):
+        try:
+            with open(path, "r", encoding=enc) as f:
+                text = f.read()
+        except Exception as exc:  # noqa: BLE001
+            LOG.debug(
+                "Не удалось прочитать %s в %s (%s): %s",
+                path, enc, type(exc).__name__, exc,
+            )
+            continue
+
+        if "\x00" in text:
+            return []
+
+        sites = load_sites_from_text(text)
+
+        if sites and enc != "utf-8-sig":
+            try:
+                with open(path, "w", encoding="utf-8-sig") as f:
+                    f.write(text)
+            except Exception as exc:  # noqa: BLE001
+                LOG.debug(
+                    "Не удалось перекодировать %s (%s): %s",
+                    path, type(exc).__name__, exc,
+                )
+
+        return sites
+
+    return []
 
 
 # ---------- Интерактивный выбор файла ----------
